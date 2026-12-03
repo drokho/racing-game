@@ -1,0 +1,77 @@
+name: Deploy to RUN.world
+
+# Builds the game and publishes it to RUN.world.
+# Needs:
+#   - Secret   RUNDOT_API_KEY : an rk_ deploy key (rundot game api-keys create)
+#   - Variable RUNDOT_GAME_ID : the game to deploy to (safety check: a key is tied to
+#     one game, so this must match it) — unless a game.config*.json is committed.
+on:
+  push:
+    branches: [main, ccr-c9f8bce8-8bl2am]
+  workflow_dispatch:
+
+concurrency:
+  group: rundot-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check deploy settings
+        id: cfg
+        env:
+          HAS_KEY: ${{ secrets.RUNDOT_API_KEY != '' }}
+          GAME_ID: ${{ vars.RUNDOT_GAME_ID }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::warning::RUNDOT_API_KEY secret is not set — skipping deploy."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ -z "$GAME_ID" ] && ! ls game.config*.json >/dev/null 2>&1; then
+            echo "::warning::Set the RUNDOT_GAME_ID repository variable (or commit game.config.json) — skipping deploy so the wrong game is never overwritten."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        if: steps.cfg.outputs.go == 'true'
+        run: npm ci
+
+      - name: Build
+        if: steps.cfg.outputs.go == 'true'
+        run: npm run build
+
+      - name: Install RUN CLI
+        if: steps.cfg.outputs.go == 'true'
+        run: |
+          curl -fsSL https://github.com/series-ai/rundot-cli-releases/releases/latest/download/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Sign in with deploy key
+        if: steps.cfg.outputs.go == 'true'
+        env:
+          RUNDOT_API_KEY: ${{ secrets.RUNDOT_API_KEY }}
+        run: |
+          printf '%s' "$RUNDOT_API_KEY" | rundot login --api-key-stdin
+          echo "This key belongs to:"
+          rundot whoami
+
+      - name: Deploy
+        if: steps.cfg.outputs.go == 'true'
+        env:
+          GAME_ID: ${{ vars.RUNDOT_GAME_ID }}
+        run: |
+          ARGS="--build-path ./dist --orientation Portrait --bump Patch"
+          if [ -n "$GAME_ID" ]; then ARGS="$ARGS --game-id $GAME_ID"; fi
+          rundot deploy $ARGS --json | tee deploy.json
+          URL=$(grep -o '"shareUrl":"[^"]*"' deploy.json | cut -d'"' -f4)
+          echo "### Deployed to RUN.world" >> "$GITHUB_STEP_SUMMARY"
+          echo "Share link: $URL" >> "$GITHUB_STEP_SUMMARY"
